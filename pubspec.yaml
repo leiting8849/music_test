@@ -1,7 +1,7 @@
 name: echo_music
-description: "Echo 回声音乐 — Flutter 重开骨架，丝滑界面验证版"
+description: "Echo 回声音乐 — Flutter 版，三平台聚合 + lx 音源"
 publish_to: 'none'
-version: 0.1.0+1
+version: 0.2.0+2
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -12,6 +12,8 @@ dependencies:
   cupertino_icons: ^1.0.8
   flutter_riverpod: ^2.5.1
   go_router: ^14.2.0
+  # 纯 Dart 二维码渲染：扫码登录时把边车返回的二维码内容画出来
+  qr_flutter: ^4.1.0
 
 dev_dependencies:
   flutter_test:
