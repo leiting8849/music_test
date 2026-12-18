@@ -1,0 +1,184 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      # 原生命令失败必须让 CI 变红：pwsh 不会因原生命令非零退出
+      # 自动失败，每条命令后显式检查 $LASTEXITCODE（下同）。
+      - name: Generate Windows platform files
+        shell: pwsh
+        run: |
+          flutter create --platforms=windows --project-name echo_music --org com.echo .
+          if ($LASTEXITCODE -ne 0) { throw "flutter create failed: $LASTEXITCODE" }
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          flutter pub get
+          if ($LASTEXITCODE -ne 0) { throw "flutter pub get failed: $LASTEXITCODE" }
+
+      - name: Analyze
+        shell: pwsh
+        run: |
+          flutter analyze
+          if ($LASTEXITCODE -ne 0) { throw "flutter analyze failed: $LASTEXITCODE" }
+
+      - name: Test
+        shell: pwsh
+        run: |
+          flutter test
+          if ($LASTEXITCODE -ne 0) { throw "flutter test failed: $LASTEXITCODE" }
+
+      - name: Build Windows release
+        shell: pwsh
+        run: |
+          flutter build windows --release
+          if ($LASTEXITCODE -ne 0) { throw "flutter build windows failed: $LASTEXITCODE" }
+
+      - name: Bundle sidecar (lx + platform APIs) and Node runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = "build/windows/x64/runner/Release"
+          # Flutter 侧按 exe 同目录 sidecar/ 定位边车，目录名必须一致
+          New-Item -ItemType Directory -Force "$release/sidecar" | Out-Null
+          Copy-Item -Recurse -Force "sidecar/*" "$release/sidecar/"
+          # 网易云官方 ncm-cli 等边车依赖（package.json 声明）
+          Push-Location "$release/sidecar"
+          npm install --omit=dev --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw "sidecar npm install failed: $LASTEXITCODE" }
+          Pop-Location
+          # 酷狗本地服务组件 MakcRe/KuGouMusicApi（MIT，非官方，保留 LICENSE）
+          # 只允许 v1.6.3 tag：克隆/校验失败即红，不回退 master，
+          # 避免上游变更悄悄进入发布包。
+          git clone --depth 1 --branch v1.6.3 https://github.com/MakcRe/KuGouMusicApi.git kugou-tmp
+          if ($LASTEXITCODE -ne 0) { throw "git clone KuGouMusicApi v1.6.3 failed: $LASTEXITCODE" }
+          $kugouTag = git -C kugou-tmp describe --tags --exact-match 2>$null
+          if ($LASTEXITCODE -ne 0 -or $kugouTag -ne "v1.6.3") {
+            $tagsAtHead = git -C kugou-tmp tag --points-at HEAD
+            if ($tagsAtHead -notcontains "v1.6.3") {
+              throw "KuGouMusicApi tag check failed: expected v1.6.3, got '$kugouTag'"
+            }
+          }
+          if (-not (Test-Path kugou-tmp/app.js)) {
+            throw "KuGouMusicApi v1.6.3 missing app.js"
+          }
+          $vendor = "$release/sidecar/vendor/kugou-api"
+          New-Item -ItemType Directory -Force $vendor | Out-Null
+          foreach ($item in @("app.js","server.js","index.js","module","util","package.json","LICENSE","README.md")) {
+            if (Test-Path "kugou-tmp/$item") {
+              Copy-Item -Recurse -Force "kugou-tmp/$item" "$vendor/$item"
+            }
+          }
+          New-Item -ItemType Directory -Force "$vendor/public" | Out-Null
+          if (Test-Path "kugou-tmp/public/index.html") {
+            Copy-Item -Force "kugou-tmp/public/index.html" "$vendor/public/index.html"
+          }
+          Push-Location $vendor
+          npm install --omit=dev --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw "kugou-api npm install failed: $LASTEXITCODE" }
+          Pop-Location
+          # Node 运行时：下载后校验存在、大小合理，并用官方
+          # SHASUMS256.txt 校验 SHA256（校验失败即红）。
+          $nodeVersion = "v22.14.0"
+          $nodeZip = "node-$nodeVersion-win-x64.zip"
+          Invoke-WebRequest "https://nodejs.org/dist/$nodeVersion/$nodeZip" -OutFile node.zip
+          if (-not (Test-Path node.zip)) { throw "Node zip download missing: node.zip" }
+          $nodeZipSize = (Get-Item node.zip).Length
+          if ($nodeZipSize -lt 10MB) {
+            throw "Node zip size unreasonable: $nodeZipSize bytes"
+          }
+          Invoke-WebRequest "https://nodejs.org/dist/$nodeVersion/SHASUMS256.txt" -OutFile SHASUMS256.txt
+          $expectedLine = Get-Content SHASUMS256.txt | Where-Object { $_ -match [regex]::Escape($nodeZip) } | Select-Object -First 1
+          if (-not $expectedLine) { throw "SHASUMS256.txt has no entry for $nodeZip" }
+          $expectedHash = ($expectedLine -split '\s+')[0].ToLower()
+          $actualHash = (Get-FileHash node.zip -Algorithm SHA256).Hash.ToLower()
+          if ($actualHash -ne $expectedHash) {
+            throw "Node zip SHA256 mismatch: expected $expectedHash, got $actualHash"
+          }
+          Expand-Archive node.zip -DestinationPath node-extract
+          Copy-Item "node-extract/node-$nodeVersion-win-x64/node.exe" "$release/sidecar/node.exe"
+
+      - name: Verify packaged sidecar (files, syntax check, smoke)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = "build/windows/x64/runner/Release"
+          # 打包后断言关键文件存在，缺任一即红。
+          $required = @(
+            "$release/sidecar/node.exe",
+            "$release/sidecar/src/host.js",
+            "$release/sidecar/node_modules/@music163/ncm-cli/dist/index.js",
+            "$release/sidecar/vendor/kugou-api/app.js"
+          )
+          foreach ($path in $required) {
+            if (-not (Test-Path $path)) { throw "Packaged file missing: $path" }
+          }
+          # 边车语法检查（package.json 的 check 脚本）。
+          Push-Location "$release/sidecar"
+          npm run check
+          if ($LASTEXITCODE -ne 0) { throw "sidecar npm run check failed: $LASTEXITCODE" }
+          Pop-Location
+          # 冒烟：用打包的 node.exe 拉起边车，临时数据目录、
+          # 禁止打开浏览器，喂 ping + platform.status 并断言 ok。
+          $smokeDataDir = Join-Path $env:RUNNER_TEMP "echo-smoke-data"
+          New-Item -ItemType Directory -Force $smokeDataDir | Out-Null
+          $env:ECHO_DATA_DIR = $smokeDataDir
+          $env:ECHO_NO_OPEN_BROWSER = "1"
+          try {
+            $smokeInput = @(
+              '{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}',
+              '{"jsonrpc":"2.0","id":2,"method":"platform.status","params":{}}',
+              '{"jsonrpc":"2.0","id":3,"method":"platform.loginCancel","params":{"source":"kugou","sessionId":"smoke-unknown"}}',
+              '{"jsonrpc":"2.0","id":4,"method":"shutdown","params":{}}'
+            ) -join "`n"
+            $output = $smokeInput | & "$release/sidecar/node.exe" "$release/sidecar/src/host.js"
+            if ($LASTEXITCODE -ne 0) { throw "sidecar smoke exited with $LASTEXITCODE" }
+            $responses = @($output | Where-Object { $_ -match '^\{' } | ForEach-Object { $_ | ConvertFrom-Json })
+            $ping = $responses | Where-Object { $_.id -eq 1 } | Select-Object -First 1
+            if (-not $ping -or $ping.result.ok -ne $true) {
+              throw "sidecar smoke ping not ok: $output"
+            }
+            $status = $responses | Where-Object { $_.id -eq 2 } | Select-Object -First 1
+            if (-not $status -or -not $status.result.platforms) {
+              throw "sidecar smoke platform.status missing platforms: $output"
+            }
+            if ($status.result.PSObject.Properties.Name -contains 'dataDir') {
+              throw "platform.status must not expose dataDir"
+            }
+            $cancel = $responses | Where-Object { $_.id -eq 3 } | Select-Object -First 1
+            if (-not $cancel -or $cancel.result.phase -ne 'expired') {
+              throw "sidecar smoke loginCancel unknown session should be expired: $output"
+            }
+          } finally {
+            Remove-Item Env:ECHO_DATA_DIR -ErrorAction SilentlyContinue
+            Remove-Item Env:ECHO_NO_OPEN_BROWSER -ErrorAction SilentlyContinue
+          }
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Compress-Archive -Path "build/windows/x64/runner/Release/*" -DestinationPath "Echo-Flutter-Windows.zip"
+          if (-not (Test-Path "Echo-Flutter-Windows.zip")) {
+            throw "Echo-Flutter-Windows.zip was not created"
+          }
+
+      - name: Upload portable build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Echo-Flutter-Windows
+          path: Echo-Flutter-Windows.zip
