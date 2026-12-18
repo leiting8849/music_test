@@ -1,0 +1,1 @@
+{"description":"Echo 回声音乐 lx 自定义音源脚本宿主（Node 边车进程）","engines":{"node":">=18"},"main":"src/host.js","name":"echo-lx-sidecar","private":true,"scripts":{"check":"node --check src/host.js && node --check src/lx-api.js","start":"node src/host.js"},"version":"0.1.0"}
