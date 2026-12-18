@@ -1,0 +1,18 @@
+{
+  "dependencies": {
+    "@music163/ncm-cli": "0.1.7",
+    "qrcode": "^1.5.4"
+  },
+  "description": "Echo 回声音乐边车进程：lx 自定义音源脚本宿主 + QQ音乐/网易云/酷狗平台 API（Node，stdio JSON-RPC）",
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "src/host.js",
+  "name": "echo-lx-sidecar",
+  "private": true,
+  "scripts": {
+    "check": "node --check src/host.js && node --check src/lx-api.js && node --check src/platform-store.js && node --check src/platform-api.js",
+    "start": "node src/host.js"
+  },
+  "version": "0.2.0"
+}
